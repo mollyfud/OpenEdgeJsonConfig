@@ -1,0 +1,34 @@
+{
+  "name": "Molly Tools",
+  "version": "1.0",
+  "oeversion": "13.0",
+  "graphicalMode": true,
+  "charset": "utf-8",
+  "extraParameters": "-cpinternal UTF-8 -cpstream UTF-8 -assemblies C:\\AI_Projects\\ProKB\\src -zn",
+  "preprocessor": {},
+  "buildPath": [
+    {
+      "type": "source",
+      "path": "c:/AI_Projects/MollyTools"
+    },
+    {
+      "type": "propath",
+      "path": "c:/AI_Projects/MollyTools",
+      "documentation": "openedge.json"
+    }
+  ],
+  "dependencies": [],
+  "dbConnections": [
+    {
+      "name": "Sports2000",
+      "connect": "-db C:/OpenEdge/130/WRK/sports2000 -ld Sports2000",
+      "schemaFile": "c:/OpenEdge/130/WRK/sports2000.df",
+      "aliases": [
+        "Sports2000"
+      ]
+    }
+  ],
+  "numThreads": 1,
+  "procedures": [],
+  "profiles": []
+}
