@@ -1,610 +1,793 @@
 (function () {
     const vscode = acquireVsCodeApi();
 
+    /** The vendored openedge-project schema, embedded in the page by the extension host. */
+    const SCHEMA = JSON.parse(document.getElementById('oe-schema').textContent);
+    const ROOT_PROPS = SCHEMA.properties;
+    const ROOT_REQUIRED = SCHEMA.required || [];
+    /** What the schema permits inside a profile's `value` object — a narrower set than the
+     *  root, and narrower per property too: profile buildPath entries have fewer keys and
+     *  no 'speedscript' type. Every schema lookup must go through scopeProps(). */
+    const PROFILE_PROPS = SCHEMA.properties.profiles.items.properties.value.properties;
+
+    // Sections are ordered by how often they get edited, not by schema order.
+    // `artifactId` leads General and `name` sits in Advanced because the schema marks name
+    // deprecated in favour of artifactId — the form should not steer people to the old key.
+    const SECTIONS = [
+        { id: 'general', label: 'General', keys: ['artifactId', 'version', 'oeversion', 'charset', 'graphicalMode', 'numThreads', 'extraParameters', 'buildDirectory'] },
+        { id: 'buildPath', label: 'Build Path', array: 'buildPath', primary: ['type', 'path'] },
+        { id: 'dbConnections', label: 'Databases', array: 'dbConnections', primary: ['name', 'connect', 'schemaFile', 'aliases'] },
+        { id: 'procedures', label: 'Startup Procedures', array: 'procedures', primary: ['name', 'mode'] },
+        { id: 'preprocessor', label: 'Preprocessor', object: 'preprocessor' },
+        { id: 'advanced', label: 'Advanced', keys: ['groupId', 'name', 'defaultProfileDisplayName', 'noExtensionBehavior', 'commentStyle', 'mainFileExtensions', 'includeFileExtensions'] }
+    ];
+
+    /**
+     * The schema states its identity rule as `anyOf: [{required:[artifactId]}, {required:[name]}]`
+     * rather than in `required`, so no per-field badge can express it — it is a choice between
+     * fields, and one of the choices is deprecated. Both facts are read back out of the schema.
+     */
+    const ANY_OF_GROUPS = (SCHEMA.anyOf || []).map(branch => branch.required || []).filter(keys => keys.length > 0);
+    const ANY_OF_KEYS = ANY_OF_GROUPS.reduce((all, keys) => all.concat(keys), []);
+
+    function isDeprecated(key) {
+        const prop = ROOT_PROPS[key];
+        return !!prop && /deprecated/i.test(prop.description || '');
+    }
+
+    /** The section that hosts the notice: the one holding a non-deprecated alternative. */
+    const ANY_OF_SECTION = (SECTIONS.find(section =>
+        (section.keys || []).some(key => ANY_OF_KEYS.indexOf(key) !== -1 && !isDeprecated(key))
+    ) || {}).id;
+
+    /** Keys that get a folder/file picker next to the text box. */
+    const FOLDER_FIELDS = new Set(['path', 'build', 'xref', 'gen', 'buildDirectory']);
+    const FILE_FIELDS = new Set(['schemaFile', 'includesFile', 'excludesFile', 'documentation']);
+
     let state = {};
     let rawText = '';
-    let lastSavedText = '';
     let workspacePath = '';
-    let activeProfileIndex = -1;
+    let activeSection = 'general';
+    /** null edits the project defaults; a number indexes state.profiles. */
+    let activeProfile = null;
+    let activeView = 'form';
 
-    const pendingChecks = new Map();
-    const pendingSelections = new Map();
+    const pendingRequests = new Map();
+    let requestSeq = 0;
 
-    // DOM Elements
-    let appDiv;
+    let root;
     let sourceTextArea;
-    let formContainer;
+
+    // ---------------------------------------------------------------- messaging
 
     window.addEventListener('message', event => {
         const message = event.data;
-        switch (message.type) {
-            case 'update':
-                rawText = message.text;
-                workspacePath = message.workspacePath;
-                updateContent();
-                break;
-            case 'pathCheckResult':
-                const checkCb = pendingChecks.get(message.requestId);
-                if (checkCb) {
-                    checkCb(message.exists);
-                    pendingChecks.delete(message.requestId);
-                }
-                break;
-            case 'pathSelectionResult':
-                const selectCb = pendingSelections.get(message.requestId);
-                if (selectCb) {
-                    selectCb(message.path);
-                    pendingSelections.delete(message.requestId);
-                }
-                break;
+        if (message.type === 'update') {
+            rawText = message.text;
+            workspacePath = message.workspacePath;
+            updateContent();
+            return;
+        }
+        const pending = pendingRequests.get(message.requestId);
+        if (pending) {
+            pendingRequests.delete(message.requestId);
+            pending(message);
         }
     });
 
-    window.onload = () => {
-        initUI();
-    };
-
-    function initUI() {
-        const root = document.getElementById('app');
-        root.innerHTML = '';
-
-        // Header
-        const header = document.createElement('div');
-        header.className = 'header-container';
-        const title = document.createElement('h1');
-        title.textContent = 'OpenEdge Project Editor';
-        const revertBtn = document.createElement('vscode-button');
-        revertBtn.textContent = 'Revert to Last Saved';
-        revertBtn.appearance = 'secondary';
-        revertBtn.addEventListener('click', () => {
-            vscode.postMessage({ type: 'revertDocument' });
-        });
-        header.appendChild(title);
-        header.appendChild(revertBtn);
-        root.appendChild(header);
-
-        // Panels
-        const panels = document.createElement('vscode-panels');
-        
-        // Form Tab
-        const tab1 = document.createElement('vscode-panel-tab');
-        tab1.id = 'tab-1';
-        tab1.textContent = 'Graphical View';
-        panels.appendChild(tab1);
-
-        // Source Tab
-        const tab2 = document.createElement('vscode-panel-tab');
-        tab2.id = 'tab-2';
-        tab2.textContent = 'Source View';
-        panels.appendChild(tab2);
-
-        // Form View
-        const view1 = document.createElement('vscode-panel-view');
-        view1.id = 'view-1';
-        formContainer = document.createElement('div');
-        formContainer.style.width = '100%';
-        view1.appendChild(formContainer);
-        panels.appendChild(view1);
-
-        // Source View
-        const view2 = document.createElement('vscode-panel-view');
-        view2.id = 'view-2';
-        sourceTextArea = document.createElement('textarea');
-        sourceTextArea.id = 'source-textarea';
-        sourceTextArea.addEventListener('input', (e) => {
-            rawText = e.target.value;
-            lastSavedText = rawText;
-            vscode.postMessage({ type: 'updateDocument', text: rawText });
-        });
-        view2.appendChild(sourceTextArea);
-        panels.appendChild(view2);
-
-        root.appendChild(panels);
+    function request(type, payload, callback) {
+        const requestId = 'r' + (++requestSeq);
+        pendingRequests.set(requestId, callback);
+        vscode.postMessage(Object.assign({ type, requestId, workspacePath }, payload));
     }
+
+    function save() {
+        vscode.postMessage({ type: 'applyChanges', state: state });
+    }
+
+    // ---------------------------------------------------------------- state sync
 
     function updateContent() {
         if (sourceTextArea && document.activeElement !== sourceTextArea) {
             sourceTextArea.value = rawText;
         }
 
-        let newParsedState = null;
+        let parsed;
         try {
-            if (rawText.trim() === '') {
-                newParsedState = {};
-            } else {
-                const textWithoutComments = rawText.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, '');
-                newParsedState = JSON.parse(textWithoutComments);
-            }
+            parsed = rawText.trim() === '' ? {} : JSON.parse(stripComments(rawText));
         } catch (err) {
-            if (formContainer) {
-                formContainer.innerHTML = `<p style="color: var(--vscode-errorForeground)">Error parsing JSON: ${err.message}. Please fix it in the Source View.</p>`;
-            }
+            renderParseError(err);
             return;
         }
 
-        // Compare parsed states to completely ignore formatting differences (spaces/newlines)
-        if (JSON.stringify(state) === JSON.stringify(newParsedState)) {
-            return; // Ignore echoed updates to preserve input focus
+        // Mirrors the extension host's diff rules (see canonical) so that the document echoed
+        // back after our own save is recognised as unchanged. Without this every keystroke
+        // would rebuild the DOM and steal focus.
+        if (JSON.stringify(canonical(state)) === JSON.stringify(canonical(parsed))) {
+            return;
         }
 
-        state = newParsedState;
-        lastSavedText = rawText;
-        renderForm();
+        state = parsed;
+        if (activeProfile !== null && !(state.profiles || [])[activeProfile]) {
+            activeProfile = null;
+        }
+        render();
     }
 
-    function saveState() {
-        lastSavedText = JSON.stringify(state, null, 2);
-        vscode.postMessage({
-            type: 'updateDocument',
-            text: lastSavedText
-        });
+    function stripComments(text) {
+        return text.replace(/"(?:\\.|[^"\\])*"|\/\*[\s\S]*?\*\/|\/\/.*/g, m => m[0] === '"' ? m : '');
     }
 
-    function generateId() {
-        return Math.random().toString(36).substring(2, 9);
-    }
-
-    function checkPath(path, callback) {
-        const id = generateId();
-        pendingChecks.set(id, callback);
-        vscode.postMessage({ type: 'checkPath', requestId: id, path, workspacePath });
-    }
-
-    function selectPath(callback) {
-        const id = generateId();
-        pendingSelections.set(id, callback);
-        vscode.postMessage({ type: 'selectPath', requestId: id, workspacePath });
-    }
-
-    function renderForm() {
-        if (!formContainer) return;
-        
-        // Preserve scroll position
-        const scrollTop = formContainer.parentElement.scrollTop;
-        
-        formContainer.innerHTML = ''; 
-        renderFormContent(formContainer, state, () => saveState());
-
-        // Render Profiles Section
-        const profilesTitle = document.createElement('h2');
-        profilesTitle.textContent = 'Profiles';
-        formContainer.appendChild(profilesTitle);
-
-        if (!state.profiles) state.profiles = [];
-
-        const profilesLayout = document.createElement('div');
-        profilesLayout.className = 'profiles-layout';
-
-        const sidebar = document.createElement('div');
-        sidebar.className = 'profiles-sidebar';
-
-        const content = document.createElement('div');
-        content.className = 'profiles-content';
-
-        const renderProfilesSidebar = () => {
-            sidebar.innerHTML = '';
-            state.profiles.forEach((prof, idx) => {
-                const item = document.createElement('div');
-                item.className = 'profile-item' + (activeProfileIndex === idx ? ' active' : '');
-                
-                const nameSpan = document.createElement('span');
-                nameSpan.textContent = prof.name || `Profile ${idx + 1}`;
-                item.appendChild(nameSpan);
-
-                const delBtn = document.createElement('vscode-button');
-                delBtn.appearance = 'icon';
-                delBtn.innerHTML = '<span class="codicon codicon-trash"></span> x';
-                delBtn.style.height = '20px';
-                delBtn.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    state.profiles.splice(idx, 1);
-                    if (activeProfileIndex === idx) activeProfileIndex = -1;
-                    else if (activeProfileIndex > idx) activeProfileIndex--;
-                    saveState();
-                    renderForm();
-                });
-                item.appendChild(delBtn);
-
-                item.addEventListener('click', () => {
-                    activeProfileIndex = idx;
-                    renderForm();
-                });
-                sidebar.appendChild(item);
-            });
-
-            const addProfBtn = document.createElement('vscode-button');
-            addProfBtn.textContent = 'Add Profile';
-            addProfBtn.style.marginTop = '10px';
-            addProfBtn.style.width = '100%';
-            addProfBtn.addEventListener('click', () => {
-                state.profiles.push({ name: 'NewProfile' });
-                activeProfileIndex = state.profiles.length - 1;
-                saveState();
-                renderForm();
-            });
-            sidebar.appendChild(addProfBtn);
-        };
-
-        const renderProfileContent = () => {
-            content.innerHTML = '';
-            if (activeProfileIndex >= 0 && activeProfileIndex < state.profiles.length) {
-                const prof = state.profiles[activeProfileIndex];
-                content.appendChild(createTextField('Profile Name', prof.name || '', val => { prof.name = val; saveState(); renderProfilesSidebar(); }));
-                
-                const sep = document.createElement('hr');
-                sep.style.borderColor = 'var(--vscode-panel-border)';
-                content.appendChild(sep);
-
-                renderFormContent(content, prof, () => saveState());
-            } else {
-                content.innerHTML = '<p style="color: var(--vscode-descriptionForeground)">Select a profile to edit its specific overrides.</p>';
-            }
-        };
-
-        renderProfilesSidebar();
-        renderProfileContent();
-
-        profilesLayout.appendChild(sidebar);
-        profilesLayout.appendChild(content);
-        formContainer.appendChild(profilesLayout);
-
-        // Restore scroll position
-        requestAnimationFrame(() => {
-            formContainer.parentElement.scrollTop = scrollTop;
-        });
-    }
-
-    function renderFormContent(container, dataObj, onChangeCallback) {
-        
-        const generalTitle = document.createElement('h3');
-        generalTitle.textContent = 'General';
-        container.appendChild(generalTitle);
-
-        container.appendChild(createTextField('Name', dataObj.name || '', val => { dataObj.name = val; onChangeCallback(); }));
-        container.appendChild(createTextField('Version', dataObj.version || '', val => { dataObj.version = val; onChangeCallback(); }));
-        container.appendChild(createTextField('OE Version', dataObj.oeversion || '', val => { dataObj.oeversion = val; onChangeCallback(); }));
-        container.appendChild(createCheckbox('Graphical Mode', dataObj.graphicalMode === true, val => { dataObj.graphicalMode = val; onChangeCallback(); }));
-        container.appendChild(createTextField('Charset', dataObj.charset || '', val => { dataObj.charset = val; onChangeCallback(); }));
-        container.appendChild(createTextField('Extra Parameters', dataObj.extraParameters || '', val => { dataObj.extraParameters = val; onChangeCallback(); }));
-        container.appendChild(createTextField('Number of Threads', dataObj.numThreads || 1, val => { dataObj.numThreads = parseInt(val, 10) || 1; onChangeCallback(); }, 'number'));
-
-        // Build Paths
-        const buildPathsTitle = document.createElement('h3');
-        buildPathsTitle.textContent = 'Build Paths';
-        container.appendChild(buildPathsTitle);
-        
-        const buildPathContainer = document.createElement('div');
-        buildPathContainer.className = 'array-container';
-        if (!dataObj.buildPath) dataObj.buildPath = [];
-
-        dataObj.buildPath.forEach((item, index) => {
-            buildPathContainer.appendChild(createBuildPathItem(item, () => {
-                dataObj.buildPath.splice(index, 1);
-                onChangeCallback();
-                renderForm();
-            }, onChangeCallback));
-        });
-
-        const addBuildPathBtn = document.createElement('vscode-button');
-        addBuildPathBtn.textContent = 'Add Build Path';
-        addBuildPathBtn.addEventListener('click', () => {
-            dataObj.buildPath.push({ type: 'source', path: '' });
-            onChangeCallback();
-            renderForm();
-        });
-        buildPathContainer.appendChild(addBuildPathBtn);
-        container.appendChild(buildPathContainer);
-
-        // DB Connections
-        const dbConnsTitle = document.createElement('h3');
-        dbConnsTitle.textContent = 'Database Connections';
-        container.appendChild(dbConnsTitle);
-        
-        const dbContainer = document.createElement('div');
-        dbContainer.className = 'array-container';
-        if (!dataObj.dbConnections) dataObj.dbConnections = [];
-
-        dataObj.dbConnections.forEach((item, index) => {
-            dbContainer.appendChild(createDbConnItem(item, () => {
-                dataObj.dbConnections.splice(index, 1);
-                onChangeCallback();
-                renderForm();
-            }, onChangeCallback));
-        });
-
-        const addDbBtn = document.createElement('vscode-button');
-        addDbBtn.textContent = 'Add Connection';
-        addDbBtn.addEventListener('click', () => {
-            dataObj.dbConnections.push({ name: '', connect: '', schemaFile: '', aliases: [] });
-            onChangeCallback();
-            renderForm();
-        });
-        dbContainer.appendChild(addDbBtn);
-        container.appendChild(dbContainer);
-
-        // Dependencies
-        const depTitle = document.createElement('h3');
-        depTitle.textContent = 'Dependencies';
-        container.appendChild(depTitle);
-
-        const depContainer = document.createElement('div');
-        depContainer.className = 'array-container';
-        if (!dataObj.dependencies) dataObj.dependencies = [];
-
-        dataObj.dependencies.forEach((item, index) => {
-            depContainer.appendChild(createDepItem(item, () => {
-                dataObj.dependencies.splice(index, 1);
-                onChangeCallback();
-                renderForm();
-            }, onChangeCallback));
-        });
-
-        const addDepBtn = document.createElement('vscode-button');
-        addDepBtn.textContent = 'Add Dependency';
-        addDepBtn.addEventListener('click', () => {
-            dataObj.dependencies.push({ groupId: '', artifactId: '', version: '', extension: '' });
-            onChangeCallback();
-            renderForm();
-        });
-        depContainer.appendChild(addDepBtn);
-        container.appendChild(depContainer);
-
-        // Procedures
-        const procTitle = document.createElement('h3');
-        procTitle.textContent = 'Procedures';
-        container.appendChild(procTitle);
-
-        const procContainer = document.createElement('div');
-        procContainer.className = 'array-container';
-        if (!dataObj.procedures) dataObj.procedures = [];
-
-        dataObj.procedures.forEach((item, index) => {
-            procContainer.appendChild(createProcItem(item, () => {
-                dataObj.procedures.splice(index, 1);
-                onChangeCallback();
-                renderForm();
-            }, onChangeCallback));
-        });
-
-        const addProcBtn = document.createElement('vscode-button');
-        addProcBtn.textContent = 'Add Procedure';
-        addProcBtn.addEventListener('click', () => {
-            dataObj.procedures.push({ mode: 'init', path: '' });
-            onChangeCallback();
-            renderForm();
-        });
-        procContainer.appendChild(addProcBtn);
-        container.appendChild(procContainer);
-
-        // Preprocessor
-        const prepTitle = document.createElement('h3');
-        prepTitle.textContent = 'Preprocessor';
-        container.appendChild(prepTitle);
-
-        if (!dataObj.preprocessor) dataObj.preprocessor = {};
-        const prepContainer = document.createElement('div');
-        prepContainer.className = 'array-container';
-
-        Object.keys(dataObj.preprocessor).forEach(key => {
-            prepContainer.appendChild(createPrepItem(key, dataObj.preprocessor[key], 
-                (oldKey, newKey, newVal) => {
-                    if (oldKey !== newKey) {
-                        delete dataObj.preprocessor[oldKey];
-                    }
-                    dataObj.preprocessor[newKey] = newVal;
-                    onChangeCallback();
-                },
-                (currentKeyToRemove) => {
-                    delete dataObj.preprocessor[currentKeyToRemove];
-                    onChangeCallback();
-                    renderForm();
+    // Mirrors the extension host's diff rule: a missing key and an empty container mean the
+    // same thing. Keys are sorted so ordering differences don't count as changes either.
+    function canonical(value) {
+        if (Array.isArray(value)) {
+            return value.map(canonical);
+        }
+        if (value && typeof value === 'object') {
+            const result = {};
+            Object.keys(value).sort().forEach(key => {
+                const child = value[key];
+                const isEmpty = (Array.isArray(child) && child.length === 0)
+                    || (child && typeof child === 'object' && !Array.isArray(child) && Object.keys(child).length === 0);
+                if (!isEmpty) {
+                    result[key] = canonical(child);
                 }
-            ));
+            });
+            return result;
+        }
+        return value;
+    }
+
+    /** The object the form is currently editing: the document root, or a profile's value. */
+    function target() {
+        if (activeProfile === null) {
+            return state;
+        }
+        const profile = state.profiles[activeProfile];
+        if (!profile.value) {
+            profile.value = {};
+        }
+        return profile.value;
+    }
+
+    /** Writes a value, removing the key entirely when cleared so the file stays tidy. */
+    function setValue(obj, key, value) {
+        if (value === '' || value === undefined || value === null) {
+            delete obj[key];
+        } else {
+            obj[key] = value;
+        }
+        save();
+    }
+
+    // ---------------------------------------------------------------- dom helpers
+
+    function el(tag, props, children) {
+        const node = document.createElement(tag);
+        Object.assign(node, props || {});
+        (children || []).forEach(child => node.appendChild(child));
+        return node;
+    }
+
+    function debounce(fn, ms) {
+        let timer;
+        return function (...args) {
+            clearTimeout(timer);
+            timer = setTimeout(() => fn.apply(null, args), ms);
+        };
+    }
+
+    let fieldSeq = 0;
+    function nextFieldId() {
+        return 'f' + (++fieldSeq);
+    }
+
+    // ---------------------------------------------------------------- shell
+
+    function render() {
+        if (!root) {
+            root = document.getElementById('app');
+        }
+        root.textContent = '';
+        root.appendChild(renderHeader());
+
+        if (activeView === 'source') {
+            root.appendChild(renderSourceView());
+            return;
+        }
+
+        const layout = el('div', { className: 'layout' });
+        layout.appendChild(renderNav());
+        const content = el('div', { className: 'content', id: 'content' });
+        renderSection(content);
+        layout.appendChild(content);
+        root.appendChild(layout);
+    }
+
+    function renderHeader() {
+        const header = el('div', { className: 'header' });
+
+        const scopeLabel = el('label', { className: 'scope-label', htmlFor: 'scope-select', textContent: 'Editing' });
+        const scope = el('select', { className: 'scope-select', id: 'scope-select' });
+        scope.appendChild(el('option', { value: '', textContent: 'Project defaults' }));
+        (state.profiles || []).forEach((profile, index) => {
+            scope.appendChild(el('option', { value: String(index), textContent: 'Profile: ' + (profile.name || 'unnamed') }));
+        });
+        scope.value = activeProfile === null ? '' : String(activeProfile);
+        scope.addEventListener('change', () => {
+            activeProfile = scope.value === '' ? null : Number(scope.value);
+            if (activeProfile !== null && !SECTION_ALLOWED(activeSection)) {
+                activeSection = 'general';
+            }
+            render();
         });
 
-        const addPrepBtn = document.createElement('vscode-button');
-        addPrepBtn.textContent = 'Add Preprocessor';
-        addPrepBtn.addEventListener('click', () => {
-            dataObj.preprocessor['NEW_KEY'] = 'value';
-            onChangeCallback();
-            renderForm();
+        const addProfile = el('button', { className: 'btn', textContent: 'Add profile' });
+        addProfile.addEventListener('click', () => {
+            if (!state.profiles) {
+                state.profiles = [];
+            }
+            state.profiles.push({ name: uniqueProfileName(), value: {} });
+            activeProfile = state.profiles.length - 1;
+            save();
+            render();
         });
-        prepContainer.appendChild(addPrepBtn);
-        container.appendChild(prepContainer);
-    }
 
-    // --- Control Generators ---
+        header.appendChild(el('div', { className: 'header-left' }, [scopeLabel, scope, addProfile]));
 
-    function createTextField(label, value, onChange, type = 'text') {
-        const group = document.createElement('div');
-        group.className = 'form-group';
-        const lbl = document.createElement('label');
-        lbl.textContent = label;
-        group.appendChild(lbl);
-        const input = document.createElement('vscode-text-field');
-        input.value = value;
-        input.type = type;
-        input.addEventListener('input', (e) => onChange(e.target.value));
-        group.appendChild(input);
-        return group;
-    }
-
-    function createCheckbox(label, checked, onChange) {
-        const group = document.createElement('div');
-        group.className = 'form-group';
-        const checkbox = document.createElement('vscode-checkbox');
-        checkbox.textContent = label;
-        checkbox.checked = checked;
-        checkbox.addEventListener('change', (e) => onChange(e.target.checked));
-        group.appendChild(checkbox);
-        return group;
-    }
-
-    function createDropdown(label, options, value, onChange) {
-        const group = document.createElement('div');
-        group.className = 'field-group';
-        group.innerHTML = `<label>${label}</label>`;
-        const dropdown = document.createElement('vscode-dropdown');
-        options.forEach(opt => {
-            const el = document.createElement('vscode-option');
-            el.textContent = opt.label;
-            el.value = opt.value;
-            dropdown.appendChild(el);
+        const viewToggle = el('div', { className: 'segmented' });
+        [['form', 'Form'], ['source', 'JSON']].forEach(([id, label]) => {
+            const button = el('button', {
+                className: 'segment' + (activeView === id ? ' active' : ''),
+                textContent: label
+            });
+            button.addEventListener('click', () => {
+                activeView = id;
+                render();
+            });
+            viewToggle.appendChild(button);
         });
-        dropdown.value = value;
-        dropdown.addEventListener('change', (e) => onChange(e.target.value));
-        group.appendChild(dropdown);
-        return group;
+        header.appendChild(viewToggle);
+
+        return header;
     }
 
-    function createPathField(label, value, onChange) {
-        const group = document.createElement('div');
-        group.className = 'field-group';
-        group.innerHTML = `<label>${label}</label>`;
-        
-        const inputGroup = document.createElement('div');
-        inputGroup.className = 'path-input-group';
-        
-        const input = document.createElement('vscode-text-field');
-        input.value = value || '';
-        
-        const errorText = document.createElement('div');
-        errorText.className = 'error-text';
-        
-        const validatePath = (val) => {
-            if (val.trim() === '') {
-                errorText.textContent = '';
+    function uniqueProfileName() {
+        const taken = new Set((state.profiles || []).map(p => p.name));
+        let n = 1;
+        while (taken.has('profile' + n)) {
+            n++;
+        }
+        return 'profile' + n;
+    }
+
+    function SECTION_ALLOWED(sectionId) {
+        const section = SECTIONS.find(s => s.id === sectionId);
+        return sectionKeys(section).length > 0;
+    }
+
+    /** The property schemas that apply to whatever scope the form is currently editing. */
+    function scopeProps() {
+        return activeProfile === null ? ROOT_PROPS : PROFILE_PROPS;
+    }
+
+    /** Keys of a section that are editable in the current scope. */
+    function sectionKeys(section) {
+        const keys = section.keys || [section.array || section.object];
+        return keys.filter(key => scopeProps()[key]);
+    }
+
+    function renderNav() {
+        const nav = el('nav', { className: 'nav' });
+        SECTIONS.forEach(section => {
+            if (sectionKeys(section).length === 0) {
                 return;
             }
-            checkPath(val, (exists) => {
-                errorText.textContent = !exists ? 'Warning: Path does not exist.' : '';
+            const count = section.array ? (target()[section.array] || []).length : 0;
+            const item = el('button', {
+                className: 'nav-item' + (activeSection === section.id ? ' active' : ''),
+                textContent: section.label
             });
-        };
-        
-        validatePath(input.value);
-
-        input.addEventListener('input', (e) => {
-            onChange(e.target.value);
-            validatePath(e.target.value);
+            if (section.array && count > 0) {
+                item.appendChild(el('span', { className: 'nav-count', textContent: String(count) }));
+            }
+            item.addEventListener('click', () => {
+                activeSection = section.id;
+                render();
+            });
+            nav.appendChild(item);
         });
 
-        const selectBtn = document.createElement('vscode-button');
-        selectBtn.textContent = 'Select...';
-        selectBtn.appearance = 'secondary';
-        selectBtn.addEventListener('click', () => {
-            selectPath((newPath) => {
-                input.value = newPath;
-                onChange(newPath);
-                validatePath(newPath);
+        if (activeProfile !== null) {
+            const remove = el('button', { className: 'btn danger nav-remove', textContent: 'Delete this profile' });
+            remove.addEventListener('click', () => {
+                state.profiles.splice(activeProfile, 1);
+                if (state.profiles.length === 0) {
+                    delete state.profiles;
+                }
+                activeProfile = null;
+                save();
+                render();
             });
+            nav.appendChild(remove);
+        }
+        return nav;
+    }
+
+    // ---------------------------------------------------------------- sections
+
+    function renderSection(content) {
+        const section = SECTIONS.find(s => s.id === activeSection) || SECTIONS[0];
+        content.appendChild(el('h2', { textContent: section.label }));
+
+        if (activeProfile !== null) {
+            content.appendChild(renderProfileIdentity());
+        }
+
+        const notice = section.id === ANY_OF_SECTION ? renderAnyOfNotice() : null;
+        if (notice) {
+            content.appendChild(notice);
+        }
+
+        if (section.array) {
+            renderArraySection(content, section);
+        } else if (section.object) {
+            renderObjectSection(content, section);
+        } else {
+            const data = target();
+            const props = scopeProps();
+            sectionKeys(section).forEach(key => {
+                content.appendChild(scalarField(data, key, props[key], ROOT_REQUIRED.indexOf(key) !== -1));
+            });
+        }
+    }
+
+    /**
+     * Warns when the document satisfies no `anyOf` branch, and nudges when it satisfies one
+     * only through a deprecated key. Profiles have no identity rule, so this is root-only.
+     */
+    function renderAnyOfNotice() {
+        if (activeProfile !== null || ANY_OF_GROUPS.length === 0) {
+            return null;
+        }
+        const satisfied = ANY_OF_GROUPS.filter(keys => keys.every(key => isSet(state, key)));
+        const preferred = ANY_OF_KEYS.filter(key => !isDeprecated(key)).map(humanize);
+
+        if (satisfied.length === 0) {
+            return el('p', {
+                className: 'notice warn',
+                textContent: 'This project has no identity yet. The schema requires '
+                    + ANY_OF_KEYS.map(humanize).join(' or ') + '.'
+            });
+        }
+        if (preferred.length > 0 && satisfied.every(keys => keys.some(isDeprecated))) {
+            return el('p', {
+                className: 'notice',
+                textContent: 'This project is identified by '
+                    + satisfied[0].map(humanize).join(' and ')
+                    + ', which the schema deprecates. ' + preferred.join(' or ')
+                    + ' is the replacement — the old key is under Advanced.'
+            });
+        }
+        return null;
+    }
+
+    function isSet(obj, key) {
+        return obj[key] !== undefined && obj[key] !== null && obj[key] !== '';
+    }
+
+    /** Name and inheritance live on the profile itself, not inside its value object. */
+    function renderProfileIdentity() {
+        const profile = state.profiles[activeProfile];
+        const box = el('div', { className: 'profile-identity' });
+
+        const nameProp = SCHEMA.properties.profiles.items.properties.name;
+        box.appendChild(scalarField(profile, 'name', nameProp, true, () => render()));
+
+        const inheritsProp = SCHEMA.properties.profiles.items.properties.inherits;
+        const options = ['', 'default'].concat(
+            (state.profiles || []).filter((_, i) => i !== activeProfile).map(p => p.name).filter(Boolean)
+        );
+        box.appendChild(selectField(profile, 'inherits', inheritsProp, options, false));
+        return box;
+    }
+
+    function renderArraySection(content, section) {
+        const data = target();
+        const items = data[section.array] || [];
+        const itemSchema = scopeProps()[section.array].items;
+
+        if (items.length === 0) {
+            content.appendChild(el('p', { className: 'empty', textContent: emptyMessage(section.id) }));
+        }
+
+        items.forEach((item, index) => {
+            content.appendChild(renderArrayItem(section, itemSchema, data, items, item, index));
         });
 
-        inputGroup.appendChild(input);
-        inputGroup.appendChild(selectBtn);
-        group.appendChild(inputGroup);
-        group.appendChild(errorText);
+        const add = el('button', { className: 'btn primary', textContent: '+ Add ' + singular(section.label) });
+        add.addEventListener('click', () => {
+            if (!data[section.array]) {
+                data[section.array] = [];
+            }
+            data[section.array].push(defaultItem(itemSchema));
+            save();
+            render();
+        });
+        content.appendChild(add);
+    }
+
+    function renderArrayItem(section, itemSchema, data, items, item, index) {
+        const card = el('div', { className: 'card' });
+
+        const head = el('div', { className: 'card-head' });
+        head.appendChild(el('span', { className: 'card-index', textContent: '#' + (index + 1) }));
+        const controls = el('div', { className: 'card-controls' });
+
+        // buildPath order is PROPATH order, so reordering is a real editing operation.
+        const up = el('button', { className: 'icon-btn', textContent: '↑', title: 'Move up', disabled: index === 0 });
+        up.addEventListener('click', () => moveItem(items, index, -1));
+        const down = el('button', { className: 'icon-btn', textContent: '↓', title: 'Move down', disabled: index === items.length - 1 });
+        down.addEventListener('click', () => moveItem(items, index, 1));
+        const remove = el('button', { className: 'icon-btn danger', textContent: '✕', title: 'Remove' });
+        remove.addEventListener('click', () => {
+            items.splice(index, 1);
+            if (items.length === 0) {
+                delete data[section.array];
+            }
+            save();
+            render();
+        });
+        [up, down, remove].forEach(button => controls.appendChild(button));
+        head.appendChild(controls);
+        card.appendChild(head);
+
+        const required = itemSchema.required || [];
+        const primary = section.primary || Object.keys(itemSchema.properties);
+        primary.forEach(key => {
+            if (itemSchema.properties[key]) {
+                card.appendChild(scalarField(item, key, itemSchema.properties[key], required.indexOf(key) !== -1));
+            }
+        });
+
+        // The schema allows many optional per-entry keys; showing all of them inline would
+        // bury the two that matter, so they live behind a disclosure.
+        const extras = Object.keys(itemSchema.properties).filter(key => primary.indexOf(key) === -1);
+        if (extras.length > 0) {
+            const details = el('details', { className: 'extras' });
+            const setCount = extras.filter(key => item[key] !== undefined).length;
+            details.open = setCount > 0;
+            details.appendChild(el('summary', {
+                textContent: 'More options' + (setCount > 0 ? ' (' + setCount + ' set)' : '')
+            }));
+            extras.forEach(key => {
+                details.appendChild(scalarField(item, key, itemSchema.properties[key], required.indexOf(key) !== -1));
+            });
+            card.appendChild(details);
+        }
+        return card;
+    }
+
+    function moveItem(items, index, delta) {
+        const [moved] = items.splice(index, 1);
+        items.splice(index + delta, 0, moved);
+        save();
+        render();
+    }
+
+    function defaultItem(itemSchema) {
+        const item = {};
+        (itemSchema.required || []).forEach(key => {
+            const prop = itemSchema.properties[key];
+            if (!prop) {
+                return;
+            }
+            if (prop.enum) {
+                item[key] = prop.enum[0];
+            } else if (prop.type === 'array') {
+                item[key] = [];
+            } else {
+                item[key] = '';
+            }
+        });
+        return item;
+    }
+
+    function emptyMessage(id) {
+        return {
+            buildPath: 'No build paths yet. Add source and PROPATH entries — their order is the PROPATH order.',
+            dbConnections: 'No database connections yet.',
+            procedures: 'No startup procedures yet. These run after DB connections and PROPATH are set up.'
+        }[id] || 'Nothing configured yet.';
+    }
+
+    function singular(label) {
+        return { 'Build Path': 'build path', 'Databases': 'connection', 'Startup Procedures': 'procedure' }[label] || label.toLowerCase();
+    }
+
+    /**
+     * The preprocessor node is a fixed set of typed properties, not a free-form map, so it
+     * renders as a normal field list rather than editable key/value pairs.
+     */
+    function renderObjectSection(content, section) {
+        const data = target();
+        const objectSchema = scopeProps()[section.object];
+        if (!data[section.object]) {
+            data[section.object] = {};
+        }
+        const node = data[section.object];
+        content.appendChild(el('p', { className: 'section-help', textContent: objectSchema.description || '' }));
+        Object.keys(objectSchema.properties).forEach(key => {
+            content.appendChild(scalarField(node, key, objectSchema.properties[key], false));
+        });
+    }
+
+    // ---------------------------------------------------------------- fields
+
+    /**
+     * Several list properties in the schema declare `items` but omit `"type": "array"` —
+     * mainFileExtensions, includeFileExtensions and buildPath[].deployment. Keying off
+     * `type` alone rendered those as plain text boxes, writing ".p, .w" where the ABL
+     * extension expects [".p", ".w"]. `items` is the reliable signal.
+     */
+    function isArrayProp(prop) {
+        return prop.type === 'array' || prop.items !== undefined;
+    }
+
+    function scalarField(obj, key, prop, required, onChange) {
+        if (prop.enum) {
+            return selectField(obj, key, prop, [''].concat(prop.enum.map(String)), required, onChange);
+        }
+        if (prop.type === 'boolean') {
+            return booleanField(obj, key, prop, onChange);
+        }
+        if (isArrayProp(prop)) {
+            return listField(obj, key, prop, required, onChange);
+        }
+        if (prop.type === 'integer' || prop.type === 'number') {
+            return numberField(obj, key, prop, required, onChange);
+        }
+        if (FOLDER_FIELDS.has(key) || FILE_FIELDS.has(key)) {
+            return pathField(obj, key, prop, required, onChange);
+        }
+        return textField(obj, key, prop, required, onChange);
+    }
+
+    function fieldShell(key, prop, required, control, id) {
+        const group = el('div', { className: 'field' });
+        const label = el('label', { htmlFor: id, textContent: humanize(key) });
+        if (required) {
+            label.appendChild(el('span', { className: 'required', textContent: 'required', title: 'Required by the schema' }));
+        }
+        group.appendChild(label);
+        group.appendChild(control);
+        if (prop.description) {
+            group.appendChild(el('p', { className: 'help', textContent: prop.description }));
+        }
         return group;
     }
 
-    function createSimpleField(label, value, onChange) {
-        const group = document.createElement('div');
-        group.className = 'field-group';
-        group.innerHTML = `<label>${label}</label>`;
-        const input = document.createElement('vscode-text-field');
-        input.value = value || '';
-        input.addEventListener('input', (e) => onChange(e.target.value));
+    function humanize(key) {
+        return key
+            .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+            .replace(/^./, c => c.toUpperCase());
+    }
+
+    /** In a profile, unset fields show the inherited project value as placeholder text. */
+    function inheritedHint(obj, key) {
+        if (activeProfile === null || obj !== target()) {
+            return '';
+        }
+        const inherited = state[key];
+        if (inherited === undefined || inherited === null || typeof inherited === 'object') {
+            return '';
+        }
+        return 'Inherited: ' + inherited;
+    }
+
+    function textField(obj, key, prop, required, onChange) {
+        const id = nextFieldId();
+        const input = el('input', {
+            type: 'text',
+            id: id,
+            value: obj[key] === undefined ? '' : String(obj[key]),
+            placeholder: inheritedHint(obj, key)
+        });
+        input.addEventListener('input', () => {
+            setValue(obj, key, input.value);
+            if (onChange) {
+                onChange();
+            }
+        });
+        return fieldShell(key, prop, required, input, id);
+    }
+
+    function numberField(obj, key, prop, required, onChange) {
+        const id = nextFieldId();
+        const input = el('input', {
+            type: 'number',
+            id: id,
+            value: obj[key] === undefined ? '' : String(obj[key]),
+            placeholder: inheritedHint(obj, key)
+        });
+        // Bounds come from the schema (numThreads is 1..32); a hardcoded min silently
+        // disagreed with it and expressed no maximum at all.
+        if (prop.minimum !== undefined) {
+            input.min = String(prop.minimum);
+        }
+        if (prop.maximum !== undefined) {
+            input.max = String(prop.maximum);
+        }
+        input.addEventListener('input', () => {
+            // An empty box means "unset", not 1 — snapping to a default made the field
+            // impossible to retype.
+            if (input.value.trim() === '') {
+                setValue(obj, key, undefined);
+            } else {
+                const parsed = parseInt(input.value, 10);
+                if (!isNaN(parsed)) {
+                    setValue(obj, key, parsed);
+                }
+            }
+            if (onChange) {
+                onChange();
+            }
+        });
+        return fieldShell(key, prop, required, input, id);
+    }
+
+    function booleanField(obj, key, prop, onChange) {
+        const id = nextFieldId();
+        const group = el('div', { className: 'field field-inline' });
+        const input = el('input', { type: 'checkbox', id: id, checked: obj[key] === true });
+        input.addEventListener('change', () => {
+            obj[key] = input.checked;
+            save();
+            if (onChange) {
+                onChange();
+            }
+        });
         group.appendChild(input);
+        const label = el('label', { htmlFor: id, textContent: humanize(key) });
+        group.appendChild(label);
+        if (prop.description) {
+            group.appendChild(el('p', { className: 'help', textContent: prop.description }));
+        }
         return group;
     }
 
-    function createRemoveBtn(onRemove) {
-        const grp = document.createElement('div');
-        grp.style.marginTop = '18px';
-        const btn = document.createElement('vscode-button');
-        btn.textContent = 'Remove';
-        btn.appearance = 'secondary';
-        btn.addEventListener('click', onRemove);
-        grp.appendChild(btn);
-        return grp;
+    function selectField(obj, key, prop, options, required, onChange) {
+        const id = nextFieldId();
+        const select = el('select', { id: id });
+        options.forEach(option => {
+            select.appendChild(el('option', {
+                value: String(option),
+                textContent: option === '' ? '(not set)' : String(option)
+            }));
+        });
+        select.value = obj[key] === undefined ? '' : String(obj[key]);
+        select.addEventListener('change', () => {
+            let value = select.value;
+            if (value !== '' && prop.type === 'integer') {
+                value = parseInt(value, 10);
+            }
+            setValue(obj, key, value);
+            if (onChange) {
+                onChange();
+            }
+        });
+        return fieldShell(key, prop, required, select, id);
     }
 
-    // --- Array Item Generators ---
-
-    function createBuildPathItem(item, onRemove, onChange) {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'array-item';
-        
-        wrapper.appendChild(createDropdown('Type', [{label:'Source', value:'source'}, {label:'Propath', value:'propath'}], item.type || 'source', val => { item.type = val; onChange(); }));
-        wrapper.appendChild(createPathField('Path', item.path, val => { item.path = val; onChange(); }));
-        wrapper.appendChild(createRemoveBtn(onRemove));
-        
-        return wrapper;
+    /** Arrays of plain strings (aliases, file extensions, deployment dirs). */
+    function listField(obj, key, prop, required, onChange) {
+        const id = nextFieldId();
+        const input = el('input', {
+            type: 'text',
+            id: id,
+            value: (obj[key] || []).join(', '),
+            placeholder: 'comma separated'
+        });
+        input.addEventListener('input', () => {
+            const parts = input.value.split(',').map(s => s.trim()).filter(Boolean);
+            if (parts.length === 0) {
+                delete obj[key];
+                save();
+            } else {
+                obj[key] = parts;
+                save();
+            }
+            if (onChange) {
+                onChange();
+            }
+        });
+        return fieldShell(key, prop, required, input, id);
     }
 
-    function createDbConnItem(item, onRemove, onChange) {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'array-item db-conn-item';
-        
-        wrapper.appendChild(createSimpleField('Name', item.name, val => { item.name = val; onChange(); }));
-        wrapper.appendChild(createSimpleField('Connect', item.connect, val => { item.connect = val; onChange(); }));
-        wrapper.appendChild(createPathField('Schema File', item.schemaFile, val => { item.schemaFile = val; onChange(); }));
-        wrapper.appendChild(createSimpleField('Aliases (comma separated)', (item.aliases || []).join(', '), val => { 
-            item.aliases = val.split(',').map(s => s.trim()).filter(s => s.length > 0); 
-            onChange(); 
-        }));
-        wrapper.appendChild(createRemoveBtn(onRemove));
-        
-        return wrapper;
+    function pathField(obj, key, prop, required, onChange) {
+        const id = nextFieldId();
+        const wants = FILE_FIELDS.has(key) ? 'file' : 'folder';
+
+        const input = el('input', {
+            type: 'text',
+            id: id,
+            value: obj[key] === undefined ? '' : String(obj[key]),
+            placeholder: inheritedHint(obj, key)
+        });
+        const status = el('p', { className: 'path-status' });
+
+        // Validation hits the filesystem, so it trails typing rather than firing per keystroke.
+        const validate = debounce(value => {
+            if (!value || value.trim() === '') {
+                status.textContent = '';
+                status.className = 'path-status';
+                return;
+            }
+            request('checkPath', { path: value }, reply => {
+                if (input.value !== value) {
+                    return; // a newer keystroke superseded this check
+                }
+                status.textContent = reply.exists ? '' : 'This ' + wants + ' does not exist yet.';
+                status.className = 'path-status' + (reply.exists ? '' : ' warn');
+            });
+        }, 300);
+
+        validate(input.value);
+        input.addEventListener('input', () => {
+            setValue(obj, key, input.value);
+            validate(input.value);
+            if (onChange) {
+                onChange();
+            }
+        });
+
+        const browse = el('button', { className: 'btn', textContent: 'Browse…' });
+        browse.addEventListener('click', () => {
+            request('selectPath', { wants }, reply => {
+                if (!reply.path) {
+                    return; // dialog cancelled
+                }
+                input.value = reply.path;
+                setValue(obj, key, reply.path);
+                validate(reply.path);
+                if (onChange) {
+                    onChange();
+                }
+            });
+        });
+
+        const row = el('div', { className: 'path-row' }, [input, browse]);
+        const group = fieldShell(key, prop, required, row, id);
+        group.appendChild(status);
+        return group;
     }
 
-    function createDepItem(item, onRemove, onChange) {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'array-item';
-        
-        wrapper.appendChild(createSimpleField('Group ID', item.groupId, val => { item.groupId = val; onChange(); }));
-        wrapper.appendChild(createSimpleField('Artifact ID', item.artifactId, val => { item.artifactId = val; onChange(); }));
-        wrapper.appendChild(createSimpleField('Version', item.version, val => { item.version = val; onChange(); }));
-        wrapper.appendChild(createSimpleField('Extension', item.extension, val => { item.extension = val; onChange(); }));
-        wrapper.appendChild(createRemoveBtn(onRemove));
-        
-        return wrapper;
+    // ---------------------------------------------------------------- source view
+
+    function renderSourceView() {
+        const wrap = el('div', { className: 'source-wrap' });
+        sourceTextArea = el('textarea', { className: 'source', spellcheck: false, value: rawText });
+        sourceTextArea.addEventListener('input', () => {
+            rawText = sourceTextArea.value;
+            vscode.postMessage({ type: 'updateDocument', text: rawText });
+        });
+        wrap.appendChild(sourceTextArea);
+        return wrap;
     }
 
-    function createProcItem(item, onRemove, onChange) {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'array-item';
-        
-        wrapper.appendChild(createDropdown('Mode', [
-            {label:'Init', value:'init'}, 
-            {label:'Once', value:'once'},
-            {label:'Persistent', value:'persistent'},
-            {label:'Super', value:'super'}
-        ], item.mode || 'init', val => { item.mode = val; onChange(); }));
-        wrapper.appendChild(createPathField('Path', item.path, val => { item.path = val; onChange(); }));
-        wrapper.appendChild(createRemoveBtn(onRemove));
-        
-        return wrapper;
+    function renderParseError(err) {
+        if (!root) {
+            root = document.getElementById('app');
+        }
+        root.textContent = '';
+        root.appendChild(renderHeader());
+        const box = el('div', { className: 'content' });
+        box.appendChild(el('h2', { textContent: 'Cannot parse this file' }));
+        box.appendChild(el('p', { className: 'parse-error', textContent: String(err && err.message || err) }));
+        box.appendChild(el('p', { className: 'help', textContent: 'Switch to the JSON view to fix it.' }));
+        root.appendChild(box);
     }
 
-    function createPrepItem(initialKey, initialValue, onUpdate, onRemove) {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'array-item';
-        
-        let currentKey = initialKey;
-        let currentValue = initialValue;
-
-        wrapper.appendChild(createSimpleField('Key', currentKey, val => { 
-            const oldKey = currentKey;
-            currentKey = val; 
-            onUpdate(oldKey, currentKey, currentValue); 
-        }));
-        wrapper.appendChild(createSimpleField('Value', currentValue, val => { 
-            currentValue = val; 
-            onUpdate(currentKey, currentKey, currentValue); 
-        }));
-        wrapper.appendChild(createRemoveBtn(() => onRemove(currentKey)));
-        
-        return wrapper;
-    }
-
+    render();
 })();

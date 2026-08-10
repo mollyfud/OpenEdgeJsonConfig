@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
-import * as fs from 'fs';
+import * as crypto from 'crypto';
 import * as path from 'path';
+import { FormattingOptions } from 'jsonc-parser';
+import { applyStateToText } from './jsonDiff';
 
 export class OpenEdgeProjectEditorProvider implements vscode.CustomTextEditorProvider {
 
@@ -31,13 +33,10 @@ export class OpenEdgeProjectEditorProvider implements vscode.CustomTextEditorPro
     ): Promise<void> {
         webviewPanel.webview.options = {
             enableScripts: true,
-            localResourceRoots: [
-                vscode.Uri.joinPath(this.context.extensionUri, 'media'),
-                vscode.Uri.joinPath(this.context.extensionUri, 'node_modules', '@vscode', 'webview-ui-toolkit', 'dist')
-            ]
+            localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, 'media')]
         };
 
-        webviewPanel.webview.html = this.getHtmlForWebview(webviewPanel.webview);
+        webviewPanel.webview.html = await this.getHtmlForWebview(webviewPanel.webview);
 
         function updateWebview() {
             let workspacePath = '';
@@ -65,16 +64,16 @@ export class OpenEdgeProjectEditorProvider implements vscode.CustomTextEditorPro
         webviewPanel.webview.onDidReceiveMessage(async e => {
             switch (e.type) {
                 case 'updateDocument':
-                    this.updateTextDocument(document, e.text);
+                    this.replaceDocumentText(document, e.text);
+                    return;
+                case 'applyChanges':
+                    this.applyStateToDocument(document, e.state);
                     return;
                 case 'checkPath':
                     this.checkPathExists(webviewPanel.webview, e.requestId, e.path, e.workspacePath);
                     return;
                 case 'selectPath':
-                    this.promptPathSelection(webviewPanel.webview, e.requestId, e.workspacePath);
-                    return;
-                case 'revertDocument':
-                    vscode.commands.executeCommand('workbench.action.files.revert', document.uri);
+                    this.promptPathSelection(webviewPanel.webview, e.requestId, e.wants, e.workspacePath);
                     return;
             }
         });
@@ -82,13 +81,15 @@ export class OpenEdgeProjectEditorProvider implements vscode.CustomTextEditorPro
         updateWebview();
     }
 
-    private getHtmlForWebview(webview: vscode.Webview): string {
+    private async getHtmlForWebview(webview: vscode.Webview): Promise<string> {
         const scriptUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'main.js'));
         const styleUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'style.css'));
-        const toolkitUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'node_modules', '@vscode', 'webview-ui-toolkit', 'dist', 'toolkit.js'));
-
-        // use nonce for security
         const nonce = getNonce();
+
+        // The form is generated from the schema rather than a hand-maintained field list, so
+        // the schema travels with the page. Escaping "<" keeps it from closing the script tag.
+        const schema = await this.loadSchema();
+        const schemaJson = JSON.stringify(schema).replace(/</g, '\\u003c');
 
         return `
             <!DOCTYPE html>
@@ -98,85 +99,130 @@ export class OpenEdgeProjectEditorProvider implements vscode.CustomTextEditorPro
                 <meta name="viewport" content="width=device-width, initial-scale=1.0">
                 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource}; script-src 'nonce-${nonce}';">
                 <link href="${styleUri}" rel="stylesheet" />
-                <script type="module" nonce="${nonce}" src="${toolkitUri}"></script>
                 <title>OpenEdge Project Editor</title>
             </head>
             <body>
                 <div id="app"></div>
+                <script type="application/json" id="oe-schema" nonce="${nonce}">${schemaJson}</script>
                 <script nonce="${nonce}" src="${scriptUri}"></script>
             </body>
             </html>
         `;
     }
 
-    private updateTextDocument(document: vscode.TextDocument, jsonString: string) {
+    private async loadSchema(): Promise<unknown> {
+        const uri = vscode.Uri.joinPath(this.context.extensionUri, 'resources', 'openedge-project.schema.json');
+        const bytes = await vscode.workspace.fs.readFile(uri);
+        return JSON.parse(Buffer.from(bytes).toString('utf8'));
+    }
+
+    /** Writes the webview's state back into the document, preserving comments and formatting. */
+    private applyStateToDocument(document: vscode.TextDocument, newState: unknown) {
+        const newText = applyStateToText(document.getText(), newState, this.getFormattingOptions(document));
+        return this.replaceDocumentText(document, newText);
+    }
+
+    /**
+     * Applies newText as a single edit spanning only the region that differs, so undo stays
+     * granular and cursors outside the edited range keep their position.
+     */
+    private replaceDocumentText(document: vscode.TextDocument, newText: string) {
+        const oldText = document.getText();
+        if (oldText === newText) {
+            return;
+        }
+
+        let start = 0;
+        const shortest = Math.min(oldText.length, newText.length);
+        while (start < shortest && oldText[start] === newText[start]) {
+            start++;
+        }
+
+        let endOld = oldText.length;
+        let endNew = newText.length;
+        while (endOld > start && endNew > start && oldText[endOld - 1] === newText[endNew - 1]) {
+            endOld--;
+            endNew--;
+        }
+
         const edit = new vscode.WorkspaceEdit();
         edit.replace(
             document.uri,
-            new vscode.Range(0, 0, document.lineCount, 0),
-            jsonString
+            new vscode.Range(document.positionAt(start), document.positionAt(endOld)),
+            newText.slice(start, endNew)
         );
         return vscode.workspace.applyEdit(edit);
     }
 
-    private checkPathExists(webview: vscode.Webview, requestId: string, targetPath: string, workspacePath?: string) {
+    /** Indentation for newly inserted blocks, taken from the file itself where possible. */
+    private getFormattingOptions(document: vscode.TextDocument): FormattingOptions {
+        const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
+
+        const indent = /^([ \t]+)\S/m.exec(document.getText().replace(/^.*\n/, ''));
+        if (indent) {
+            const insertSpaces = !indent[1].startsWith('\t');
+            return { insertSpaces, tabSize: insertSpaces ? indent[1].length : 1, eol };
+        }
+
+        const config = vscode.workspace.getConfiguration('editor', document.uri);
+        return {
+            insertSpaces: config.get<boolean>('insertSpaces', true),
+            tabSize: config.get<number>('tabSize', 2),
+            eol
+        };
+    }
+
+    private async checkPathExists(webview: vscode.Webview, requestId: string, targetPath: string, workspacePath?: string) {
         let absolutePath = targetPath;
         if (!path.isAbsolute(targetPath) && workspacePath) {
              absolutePath = path.join(workspacePath, targetPath);
         }
-        
+
+
+        // vscode.workspace.fs keeps this off the synchronous Node path, so a slow or
+        // disconnected remote filesystem cannot stall the extension host.
         let exists = false;
         try {
-             exists = fs.existsSync(absolutePath);
-        } catch(err) {
-             exists = false;
+            await vscode.workspace.fs.stat(vscode.Uri.file(absolutePath));
+            exists = true;
+        } catch (err) {
+            exists = false;
         }
 
+        webview.postMessage({ type: 'pathCheckResult', requestId, exists });
+    }
+
+    private async promptPathSelection(webview: vscode.Webview, requestId: string, wants: string, workspacePath?: string) {
+        const selectFiles = wants === 'file';
+        const uri = await vscode.window.showOpenDialog({
+            canSelectFiles: selectFiles,
+            canSelectFolders: !selectFiles,
+            canSelectMany: false,
+            defaultUri: workspacePath ? vscode.Uri.file(workspacePath) : undefined,
+            openLabel: selectFiles ? 'Select File' : 'Select Folder'
+        });
+
+        // Always answer, including on cancel: the webview holds a pending callback per
+        // request and would otherwise leak it.
         webview.postMessage({
-            type: 'pathCheckResult',
-            requestId: requestId,
-            exists: exists
+            type: 'pathSelectionResult',
+            requestId,
+            path: uri && uri[0] ? this.toProjectPath(uri[0].fsPath, workspacePath) : undefined
         });
     }
 
-    private async promptPathSelection(webview: vscode.Webview, requestId: string, workspacePath?: string) {
-        const defaultUri = workspacePath ? vscode.Uri.file(workspacePath) : undefined;
-        const uri = await vscode.window.showOpenDialog({
-            canSelectFiles: false,
-            canSelectFolders: true,
-            canSelectMany: false,
-            defaultUri: defaultUri,
-            openLabel: 'Select Folder'
-        });
-
-        if (uri && uri[0]) {
-             let selectedPath = uri[0].fsPath;
-             if (workspacePath && selectedPath.startsWith(workspacePath)) {
-                 // Try relative path handling. Be careful with slashes on Windows.
-                 let relPath = path.relative(workspacePath, selectedPath);
-                 if (relPath) {
-                    // standardize to forward slashes for cross-platform
-                    relPath = relPath.replace(/\\/g, '/');
-                    selectedPath = relPath;
-                 }
-             } else {
-                 selectedPath = selectedPath.replace(/\\/g, '/');
-             }
-             
-             webview.postMessage({
-                 type: 'pathSelectionResult',
-                 requestId: requestId,
-                 path: selectedPath
-             });
+    /** Workspace-relative where possible, and always forward-slashed so the JSON ports. */
+    private toProjectPath(selectedPath: string, workspacePath?: string): string {
+        if (workspacePath) {
+            const relative = path.relative(workspacePath, selectedPath);
+            if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+                return relative.replace(/\\/g, '/');
+            }
         }
+        return selectedPath.replace(/\\/g, '/');
     }
 }
 
 function getNonce() {
-    let text = '';
-    const possible = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    for (let i = 0; i < 32; i++) {
-        text += possible.charAt(Math.floor(Math.random() * possible.length));
-    }
-    return text;
+    return crypto.randomBytes(16).toString('base64');
 }

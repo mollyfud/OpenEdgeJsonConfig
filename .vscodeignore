@@ -1,0 +1,9 @@
+.vscode/**
+.gitignore
+src/**
+test/**
+examples/**
+tsconfig.json
+out/**/*.map
+CLAUDE.md
+**/*.ts

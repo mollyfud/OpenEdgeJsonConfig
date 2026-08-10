@@ -7,8 +7,19 @@
     "vscode": "^1.80.0"
   },
   "categories": [
-    "Other"
+    "Programming Languages",
+    "Visualization"
   ],
+  "keywords": [
+    "openedge",
+    "progress",
+    "abl",
+    "openedge-project.json"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mollyfud/OpenEdgeJsonConfig.git"
+  },
   "main": "./out/extension.js",
   "contributes": {
     "customEditors": [
@@ -22,20 +33,27 @@
         ],
         "priority": "default"
       }
+    ],
+    "jsonValidation": [
+      {
+        "fileMatch": "openedge-project.json",
+        "url": "./resources/openedge-project.schema.json"
+      }
     ]
   },
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "build": "npm run compile"
+    "build": "npm run compile",
+    "test": "npm run compile && node --test \"test/**/*.test.js\""
   },
   "dependencies": {
-    "@vscode/webview-ui-toolkit": "^1.4.0"
+    "jsonc-parser": "^3.3.1"
   },
   "devDependencies": {
-    "@types/vscode": "^1.80.0",
     "@types/node": "18.x",
+    "@types/vscode": "^1.80.0",
     "typescript": "^5.1.3"
   }
 }
