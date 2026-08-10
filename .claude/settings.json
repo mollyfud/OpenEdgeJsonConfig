@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(sed -i 's@const ANY_OF_GROUPS = \\(SCHEMA.anyOf || \\\\[\\\\]\\)@const ANY_OF_GROUPS = \\([]\\)@' media/main.js)",
+      "Bash(sed -i 's@if \\(prop.maximum !== undefined\\) {@if \\(false\\) {@' media/main.js)",
+      "Bash(grep -c \"ANY_OF_GROUPS = \\(\\\\[\\\\]\\)\\\\|if \\(false\\) {\\\\|keys: \\\\['name', 'version'\" media/main.js)",
+      "Bash(npx tsc *)",
+      "Bash(git add *)"
+    ]
+  }
+}
